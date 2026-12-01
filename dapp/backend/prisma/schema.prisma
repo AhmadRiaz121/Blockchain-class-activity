@@ -1,0 +1,110 @@
+// PostgreSQL schema for the DApp backend.
+//
+// Design: event-sourced.
+//   ChainEvent  = every decoded contract log (idempotent key: txHash:logIndex), from the Alchemy webhook (unconfirmed)
+//                 or the reconciler (confirmed after N blocks).
+//   Read-models = your app tables, PROJECTED from ChainEvents. Each row references the event that created it with
+//                 onDelete: Cascade, so if a chain reorg removes an event, everything derived from it disappears too.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum EventSource {
+  WEBHOOK
+  RECONCILER
+}
+
+model ChainEvent {
+  id             String      @id // `${txHash}:${logIndex}`
+  eventName      String
+  blockNumber    Int
+  blockHash      String
+  blockTimestamp DateTime
+  txHash         String
+  logIndex       Int
+  args           Json
+  source         EventSource
+  confirmed      Boolean     @default(false)
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+
+  postedItem    Item?      @relation("ItemPostedEvent")
+  claim         Claim?
+  approval      Approval?
+  cancellation  Cancellation?
+
+  @@index([blockNumber])
+  @@index([confirmed, blockNumber])
+}
+
+// One row per on-chain item, created when ItemPosted arrives. Its status is NOT stored here: it is derived
+// (in the API layer) from which of claim / approval / cancellation exist, so a reorg that cascades one of
+// those away automatically "un-happens" the status too, with nothing to manually revert.
+model Item {
+  id          Int        @id // on-chain itemId
+  owner       String // lower-case address
+  description String
+  bountyWei   String // uint256 as text - too big for Int
+  deadline    DateTime
+  postedAt    DateTime
+
+  postedEventId String     @unique
+  postedEvent   ChainEvent @relation("ItemPostedEvent", fields: [postedEventId], references: [id], onDelete: Cascade)
+
+  claim        Claim?
+  approval     Approval?
+  cancellation Cancellation?
+
+  @@index([owner])
+}
+
+// At most one active claim per item in this simple design: a new claim can only land while status is OPEN.
+model Claim {
+  id      String     @id // = ChainEvent.id
+  event   ChainEvent @relation(fields: [id], references: [id], onDelete: Cascade)
+  itemId  Int        @unique
+  item    Item       @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  finder  String // lower-case address
+  note    String
+  claimedAt DateTime
+
+  @@index([finder])
+}
+
+model Approval {
+  id         String     @id // = ChainEvent.id
+  event      ChainEvent @relation(fields: [id], references: [id], onDelete: Cascade)
+  itemId     Int        @unique
+  item       Item       @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  finder     String
+  bountyWei  String
+  approvedAt DateTime
+}
+
+model Cancellation {
+  id          String     @id // = ChainEvent.id
+  event       ChainEvent @relation(fields: [id], references: [id], onDelete: Cascade)
+  itemId      Int        @unique
+  item        Item       @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  refundWei   String
+  cancelledAt DateTime
+}
+
+model WebhookDelivery {
+  id         String   @id // Alchemy event id (whevt_...)
+  webhookId  String
+  logCount   Int
+  receivedAt DateTime @default(now())
+}
+
+model SyncState {
+  id                 Int      @id @default(1)
+  lastConfirmedBlock Int
+  updatedAt          DateTime @updatedAt
+}
